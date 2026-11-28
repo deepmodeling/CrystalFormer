@@ -78,9 +78,14 @@ def make_loss_fn(n_max, atom_types, wyck_types, Kx, Kl, transformer, lamb_a=1.0,
                                                atom_types:atom_types+Kl+2*6*Kl], [Kl, Kl+Kl*6], axis=-1)
         mu = mu.reshape(Kl, 6)
         sigma = sigma.reshape(Kl, 6)
-        logp_l = jax.vmap(jax.scipy.stats.norm.logpdf, (None, 0, 0))(L,mu,sigma) #(Kl, 6)
-        logp_l = jax.scipy.special.logsumexp(l_logit[:, None] + logp_l, axis=0) # (6,)
-        logp_l = jnp.sum(jnp.where((lattice_mask[G-1]>0), logp_l, jnp.zeros_like(logp_l)))
+        axis_logp = jax.vmap(jax.scipy.stats.norm.logpdf, (None, 0, 0))(L, mu, sigma)  # (Kl, 6)
+        free_mask = lattice_mask[G - 1] > 0
+        # sample.py draws ONE shared mixture component k for all six lattice parameters.
+        component_logp = jnp.sum(
+            jnp.where(free_mask[None, :], axis_logp, jnp.zeros_like(axis_logp)),
+            axis=1,
+        )  # (Kl,)
+        logp_l = jax.scipy.special.logsumexp(l_logit + component_logp)
         
         return logp_g, logp_w, logp_xyz, logp_a, logp_l
 
