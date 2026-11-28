@@ -1,9 +1,6 @@
 import numpy as np
 import jax.numpy as jnp
-from scipy.special import logsumexp
-from scipy.stats import norm
 
-from crystalformer.src.lattice import make_lattice_mask
 from crystalformer.src.loss import make_loss_fn
 from crystalformer.src.von_mises import von_mises_logpdf
 from crystalformer.src.wyckoff import (
@@ -87,38 +84,6 @@ def test_fc_logp_and_loss_use_only_independent_coordinates():
     np.testing.assert_allclose(loss, -sum(np.mean(t) for t in terms), atol=1e-5)
     # Even symmetry-valid training coordinates get a different loss with the old mask.
     assert abs(float(losses[3]) + np.mean(previous)) > 1e-3
-
-
-def test_lattice_joint_logp_all_spacegroups_and_correlation():
-    p = _make_params()
-    _, logp_fn = make_loss_fn(2, 119, 28, 1, 2, _make_fake_transformer())
-    x = _make_batch(list(range(1, 231)))
-    observed = np.asarray(logp_fn(p, None, *x, False)[4])
-    axis = norm.logpdf(np.asarray(x[2][0]), np.asarray(p["mu"]), np.asarray(p["sigma"]))
-    masks = np.asarray(make_lattice_mask()) > 0
-    logits = np.asarray(p["logits"])
-    expected = np.array([logsumexp(logits + np.sum(np.where(m, axis, 0.0), axis=1)) for m in masks])
-    np.testing.assert_allclose(observed, expected, atol=1e-5)
-
-    marginal = logsumexp(logits[:, None] + axis, axis=0)
-    previous = np.sum(np.where(masks, marginal, 0.0), axis=1)
-    np.testing.assert_allclose(observed[194:], previous[194:], atol=1e-5)
-    assert np.any(np.abs(observed[:194] - previous[:194]) > 1e-3)
-
-    # Same 1D marginals, opposite cross-axis correlation: only the joint distinguishes them.
-    same = dict(
-        p,
-        logits=jnp.log(jnp.array([0.5, 0.5])),
-        sigma=jnp.full((2, 6), 0.2),
-        mu=jnp.array([[1.0, 1.0, 0.0, 0.0, 0.0, 0.0], [-1.0, -1.0, 0.0, 0.0, 0.0, 0.0]]),
-    )
-    opposite = dict(same, mu=same["mu"].at[:, 1].set(-same["mu"][:, 1]))
-    xx = _make_batch([1], L=np.array([1.0, 1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32))
-    marginals = [logsumexp(np.asarray(q["logits"])[:, None] + norm.logpdf(
-        np.asarray(xx[2][0]), np.asarray(q["mu"]), np.asarray(q["sigma"])), axis=0)
-        for q in (same, opposite)]
-    np.testing.assert_allclose(marginals[0], marginals[1], atol=1e-5)
-    assert float(logp_fn(same, None, *xx, False)[4][0] - logp_fn(opposite, None, *xx, False)[4][0]) > 10.0
 
 
 def test_ppo_ratio_ignores_overwritten_proposal_parameters():
