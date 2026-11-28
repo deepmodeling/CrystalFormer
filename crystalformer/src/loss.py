@@ -5,23 +5,10 @@ from functools import partial
 
 from crystalformer.src.von_mises import von_mises_logpdf
 from crystalformer.src.lattice import make_lattice_mask
-from crystalformer.src.wyckoff import mult_table, fc_mask_table, fc_independent_mask_table
+from crystalformer.src.wyckoff import mult_table, fc_independent_mask_table
 
 
-def make_loss_fn(
-    n_max,
-    atom_types,
-    wyck_types,
-    Kx,
-    Kl,
-    transformer,
-    lamb_a=1.0,
-    lamb_w=1.0,
-    lamb_l=1.0,
-    *,
-    fc_mask_mode="independent",
-    lattice_logp_mode="joint",
-):
+def make_loss_fn(n_max, atom_types, wyck_types, Kx, Kl, transformer, lamb_a=1.0, lamb_w=1.0, lamb_l=1.0):
     """
     Args:
       n_max: maximum number of atoms in the unit cell
@@ -33,26 +20,12 @@ def make_loss_fn(
       lamb_a: weight for atom type loss
       lamb_w: weight for wyckoff position loss
       lamb_l: weight for lattice parameter loss
-      fc_mask_mode: "independent" for retained random coordinates, or "legacy"
-        for all nonconstant coordinates
-      lattice_logp_mode: "joint" for a shared mixture component, or "legacy"
-        for the product of axis-wise marginals
 
     Returns:
       loss_fn: loss function
       logp_fn: log probability function
     """
     
-    if fc_mask_mode == "independent":
-        coordinate_mask_table = fc_independent_mask_table
-    elif fc_mask_mode == "legacy":
-        coordinate_mask_table = fc_mask_table
-    else:
-        raise ValueError(f"Unknown fc_mask_mode: {fc_mask_mode!r}")
-
-    if lattice_logp_mode not in ("joint", "legacy"):
-        raise ValueError(f"Unknown lattice_logp_mode: {lattice_logp_mode!r}")
-
     coord_types = 3*Kx
     lattice_mask = make_lattice_mask()
 
@@ -94,7 +67,7 @@ def make_loss_fn(
 
         X, Y, Z = XYZ[:, 0], XYZ[:, 1], XYZ[:,2]
 
-        fc_mask = jnp.logical_and((W > 0)[:, None], coordinate_mask_table[G - 1, W])  # (n_max, 3)
+        fc_mask = jnp.logical_and((W > 0)[:, None], fc_independent_mask_table[G - 1, W])  # (n_max, 3)
         logp_x = compute_logp_x(h_x, X, fc_mask[:, 0])
         logp_y = compute_logp_x(h_y, Y, fc_mask[:, 1])
         logp_z = compute_logp_x(h_z, Z, fc_mask[:, 2])
@@ -107,16 +80,12 @@ def make_loss_fn(
         sigma = sigma.reshape(Kl, 6)
         axis_logp = jax.vmap(jax.scipy.stats.norm.logpdf, (None, 0, 0))(L, mu, sigma)  # (Kl, 6)
         free_mask = lattice_mask[G - 1] > 0
-        if lattice_logp_mode == "joint":
-            # sample.py draws ONE shared mixture component k for all six lattice parameters.
-            component_logp = jnp.sum(
-                jnp.where(free_mask[None, :], axis_logp, jnp.zeros_like(axis_logp)),
-                axis=1,
-            )  # (Kl,)
-            logp_l = jax.scipy.special.logsumexp(l_logit + component_logp)
-        else:
-            marginal = jax.scipy.special.logsumexp(l_logit[:, None] + axis_logp, axis=0)  # (6,)
-            logp_l = jnp.sum(jnp.where(free_mask, marginal, jnp.zeros_like(marginal)))
+        # sample.py draws ONE shared mixture component k for all six lattice parameters.
+        component_logp = jnp.sum(
+            jnp.where(free_mask[None, :], axis_logp, jnp.zeros_like(axis_logp)),
+            axis=1,
+        )  # (Kl,)
+        logp_l = jax.scipy.special.logsumexp(l_logit + component_logp)
         
         return logp_g, logp_w, logp_xyz, logp_a, logp_l
 
