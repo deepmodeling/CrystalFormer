@@ -42,6 +42,9 @@ mult_table = np.zeros((230, 28), dtype=int) # mult_table[g-1, w] = multiplicity 
 wmax_table = np.zeros((230,), dtype=int)    # wmax_table[g-1] = number of possible wyckoff letters for g 
 dof0_table = np.ones((230, 28), dtype=bool)  # dof0_table[g-1, w] = True for those wyckoff points with dof = 0 (no continuous dof)
 fc_mask_table = np.zeros((230, 28, 3), dtype=bool) # fc_mask_table[g-1, w] = True for continuous fc 
+# Independent random coordinates actually retained by the x -> y -> z sampler
+# (i.e., diagonal entry == 1 in the first Wyckoff generator's 3x3 linear part).
+fc_independent_mask_table = np.zeros((230, 28, 3), dtype=bool)
 
 def build_g_code():
     #use general wyckoff position as the code for space groups
@@ -83,12 +86,14 @@ for g in range(230):
         symops[g, w+1, :, :, :] = np.tile(wyckoff, (repeats, 1, 1))
         dof0_table[g, w+1] = np.linalg.matrix_rank(wyckoff[0, :3, :3]) == 0
         fc_mask_table[g, w+1] = jnp.abs(wyckoff[0, :3, :3]).sum(axis=1)!=0 
+        fc_independent_mask_table[g, w+1] = np.diag(wyckoff[0, :3, :3]) == 1
 
 symops = jnp.array(symops)
 mult_table = jnp.array(mult_table)
 wmax_table = jnp.array(wmax_table)
 dof0_table = jnp.array(dof0_table)
 fc_mask_table = jnp.array(fc_mask_table)
+fc_independent_mask_table = jnp.array(fc_independent_mask_table)
 
 def symmetrize_atoms(g, w, x):
     '''
