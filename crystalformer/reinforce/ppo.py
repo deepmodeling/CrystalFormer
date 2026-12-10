@@ -70,7 +70,94 @@ def update_replay_buffer(exp_buffer, G, L, XYZ, A, W, rewards, batchsize):
     )
 
 
-def train(key, optimizer, opt_state, logp_fn, batch_reward_fn, ppo_loss_fn, sample_crystal, composition, params, epoch_finished, epochs, ppo_epochs, batchsize, path):
+def restore_opt_state(opt_state, ckpt_opt_state):
+    """Restore an Optax optimizer state PyTree when its structure and leaf shapes match.
+
+    Optax optimizer states are immutable PyTrees (tuples of NamedTuples), not dicts,
+    so ``opt_state.update(...)`` always fails. This helper validates PyTree structure
+    and leaf shapes before restoring, falling back to the initialized ``opt_state``
+    if the checkpoint was saved with an incompatible optimizer.
+    """
+    if ckpt_opt_state is None:
+        return opt_state, False
+
+    target_leaves, target_treedef = jax.tree_util.tree_flatten(opt_state)
+    ckpt_leaves, ckpt_treedef = jax.tree_util.tree_flatten(ckpt_opt_state)
+    if target_treedef != ckpt_treedef:
+        return opt_state, False
+    if any(jnp.shape(a) != jnp.shape(b) for a, b in zip(target_leaves, ckpt_leaves)):
+        return opt_state, False
+
+    restored_leaves = [
+        jnp.asarray(b, dtype=a.dtype) if hasattr(a, "dtype") else b
+        for a, b in zip(target_leaves, ckpt_leaves)
+    ]
+    return jax.tree_util.tree_unflatten(target_treedef, restored_leaves), True
+
+
+def load_ppo_checkpoints(params, optimizer, restore_path=None, output_path=None, pretrain_path=None):
+    """Load PPO policy params, frozen KL reference params, and optimizer state.
+
+    Initializes ``opt_state = optimizer.init(params)`` after loading ``params``
+    so optimizer state dtypes always match the loaded parameters (e.g. float32
+    checkpoints loaded under ``jax_enable_x64=True``).
+
+    Supports:
+    - Fresh PPO from ``--pretrain_path`` (empty ``output_path``): initializes ``params``
+      from ``pretrain_path`` with a fresh ``opt_state`` and ``epoch_finished = 0``.
+    - Resuming PPO with ``--pretrain_path`` + ``--restore_path`` (or existing checkpoints
+      in ``output_path``): restores ``params`` and compatible ``opt_state`` from the RL
+      checkpoint while keeping ``pretrain_params`` frozen at ``pretrain_path``.
+    - Legacy ``--restore_path`` without ``--pretrain_path``: loads ``params`` and uses
+      it as ``pretrain_params``. Only restores ``opt_state`` if the checkpoint is marked
+      as a PPO checkpoint (``is_ppo=True``), so starting fresh PPO from an SFT checkpoint
+      does not inherit SFT's Adam moments and step count.
+    """
+    pretrain_params = None
+    if pretrain_path is not None:
+        pretrain_ckpt_filename, pretrain_epoch = checkpoint.find_ckpt_filename(pretrain_path)
+        if pretrain_ckpt_filename is None:
+            raise FileNotFoundError(f"No pretrain checkpoint found at: {pretrain_path}")
+        print("Load pretrain reference checkpoint: %s, epoch finished: %g" % (pretrain_ckpt_filename, pretrain_epoch))
+        pretrain_params = checkpoint.load_data(pretrain_ckpt_filename)["params"]
+
+    loaded_from_output = restore_path is None and output_path is not None
+    search_path = restore_path or output_path
+    ckpt_filename, epoch_finished = (
+        checkpoint.find_ckpt_filename(search_path) if search_path is not None else (None, 0)
+    )
+
+    ckpt = None
+    if ckpt_filename is not None:
+        print("Load checkpoint file: %s, epoch finished: %g" % (ckpt_filename, epoch_finished))
+        ckpt = checkpoint.load_data(ckpt_filename)
+        params = ckpt["params"]
+    elif pretrain_params is not None:
+        print("No RL checkpoint found in output path; initializing policy from pretrain checkpoint.")
+        params = pretrain_params
+        epoch_finished = 0
+    else:
+        print("No checkpoint file found. Start from scratch.")
+
+    # Initialize optimizer AFTER loading params so opt_state leaf dtypes match params.
+    opt_state = optimizer.init(params)
+
+    if ckpt is not None:
+        is_rl_resume = (pretrain_path is not None) or loaded_from_output or bool(ckpt.get("is_ppo", False))
+        if is_rl_resume:
+            opt_state, opt_restored = restore_opt_state(opt_state, ckpt.get("opt_state"))
+            if not opt_restored:
+                print("Failed to restore opt_state from checkpoint; using freshly initialized opt_state.")
+        else:
+            print("Loaded non-PPO checkpoint without --pretrain_path; using freshly initialized opt_state.")
+
+    if pretrain_params is None:
+        pretrain_params = params
+
+    return params, pretrain_params, opt_state, epoch_finished
+
+
+def train(key, optimizer, opt_state, logp_fn, batch_reward_fn, ppo_loss_fn, sample_crystal, composition, params, epoch_finished, epochs, ppo_epochs, batchsize, path, pretrain_params=None):
 
     is_comp_provided = jnp.sum(composition) > 0
     num_devices = jax.local_device_count()
@@ -100,7 +187,8 @@ def train(key, optimizer, opt_state, logp_fn, batch_reward_fn, ppo_loss_fn, samp
         else:
             f.write("epoch f_mean f_err f_max\n")
 
-    pretrain_params = params
+    if pretrain_params is None:
+        pretrain_params = params
     logp_fn = jax.jit(logp_fn, static_argnums=8)
     
     global_ehull_min = jnp.inf
@@ -257,7 +345,8 @@ def train(key, optimizer, opt_state, logp_fn, batch_reward_fn, ppo_loss_fn, samp
 
         if epoch % 10 == 0:
             ckpt = {"params": params,
-                    "opt_state" : opt_state
+                    "opt_state": opt_state,
+                    "is_ppo": True,
                    }
             ckpt_filename = os.path.join(path, "epoch_%06d.pkl" %(epoch))
             checkpoint.save_data(ckpt, ckpt_filename)
