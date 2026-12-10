@@ -13,7 +13,7 @@ from crystalformer.src.transformer import make_transformer
 from crystalformer.src.sample import make_sample_crystal
 from crystalformer.src.formula import formula_string_to_composition_vector
 import crystalformer.src.checkpoint as checkpoint
-from crystalformer.reinforce.ppo import train, make_ppo_loss_fn
+from crystalformer.reinforce.ppo import train, make_ppo_loss_fn, load_ppo_checkpoints
 
 from orb_models.forcefield import pretrained
 
@@ -31,7 +31,8 @@ def main():
     group.add_argument("--optimizer", type=str, default="adam", choices=["adam", "adamw"], help="optimizer type")
 
     group.add_argument("--folder", default="./data/", help="the folder to save data")
-    group.add_argument("--restore_path", default=None, help="checkpoint path or file")
+    group.add_argument("--restore_path", default=None, help="checkpoint path or file to resume policy/optimizer state from")
+    group.add_argument("--pretrain_path", default=None, help="pretrained reference checkpoint path or file for frozen KL regularization (defaults to --restore_path when omitted)")
 
     group.add_argument('--num_io_process', type=int, default=40, help='number of process used in multiprocessing io')
 
@@ -137,15 +138,6 @@ def main():
         print("Will output samples to: %s" % output_path)
 
 
-    print("\n========== Load checkpoint==========")
-    ckpt_filename, epoch_finished = checkpoint.find_ckpt_filename(args.restore_path or output_path) 
-    if ckpt_filename is not None:
-        print("Load checkpoint file: %s, epoch finished: %g" %(ckpt_filename, epoch_finished))
-        ckpt = checkpoint.load_data(ckpt_filename)
-        params = ckpt["params"]
-    else:
-        print("No checkpoint file found. Start from scratch.")
-
     schedule = lambda t: args.lr/(1+args.lr_decay*t)
 
     if args.optimizer == "adam":
@@ -159,11 +151,15 @@ def main():
                             )
 
     opt_state = optimizer.init(params)
-    try:
-        opt_state.update(ckpt["opt_state"])
-    except: 
-        print ("failed to update opt_state from checkpoint")
-        pass 
+
+    print("\n========== Load checkpoint==========")
+    params, pretrain_params, opt_state, epoch_finished = load_ppo_checkpoints(
+        params,
+        opt_state,
+        restore_path=args.restore_path,
+        output_path=output_path,
+        pretrain_path=args.pretrain_path,
+    )
 
     print("\n========== Load mlff ==========")
     print(f"Using {args.mlff_model} model at {args.mlff_path}")
@@ -237,7 +233,8 @@ def main():
 
     # PPO training
     params, opt_state = train(key, optimizer, opt_state, logp_fn, batch_reward_fn, ppo_loss_fn, sample_crystal,
-                               composition, params, epoch_finished, args.epochs, args.ppo_epochs, args.batchsize, output_path
+                               composition, params, epoch_finished, args.epochs, args.ppo_epochs, args.batchsize, output_path,
+                               pretrain_params=pretrain_params
                                )
 
 
