@@ -15,9 +15,11 @@ def _make_fake_logp_fn():
     return logp_fn
 
 
-def test_unclipped_matches_previous_objective_and_gradient():
+def test_unclipped_matches_exact_reinforce_value_and_gradient():
     """When ratios lie strictly inside (1 - eps_clip, 1 + eps_clip),
-    the decoupled objective and its gradient match the original unclipped expression."""
+    the objective matches E[r*(A - beta*kl - alpha*logp)] + gamma*E_buf[logp],
+    and its gradient is the exact REINFORCE score-function gradient without the
+    spurious -(beta + alpha) * r term."""
     eps_clip = 0.2
     beta, alpha, gamma = 0.15, 0.05, 0.4
     logp_fn = _make_fake_logp_fn()
@@ -31,21 +33,39 @@ def test_unclipped_matches_previous_objective_and_gradient():
     pretrain_logp = jnp.array([-1.8, -2.0, -2.5])
     advantages = jnp.array([1.2, -0.7, 0.3])
 
-    def legacy_unclipped(p):
-        logp = p["theta"][x[0]]
-        logp_buf = p["theta"][buf[0]]
-        kl = logp - pretrain_logp
-        ratios = jnp.exp(logp - old_logp)
-        return jnp.mean(ratios * (advantages - beta * kl - alpha * logp)) + gamma * jnp.mean(logp_buf)
-
     (val, aux), grad = jax.value_and_grad(ppo_loss_fn, has_aux=True)(
         params, None, buf, x, old_logp, pretrain_logp, advantages
     )
-    ref_val, ref_grad = jax.value_and_grad(legacy_unclipped)(params)
 
-    np.testing.assert_allclose(np.asarray(val), np.asarray(ref_val), atol=1e-6)
-    np.testing.assert_allclose(np.asarray(grad["theta"]), np.asarray(ref_grad["theta"]), atol=1e-6)
-    np.testing.assert_allclose(np.asarray(aux[0]), np.asarray(jnp.mean(params["theta"][x[0]] - pretrain_logp)), atol=1e-6)
+    logp = params["theta"][x[0]]
+    kl = logp - pretrain_logp
+    ratios = jnp.exp(logp - old_logp)
+    expected_val = jnp.mean(ratios * (advantages - beta * kl - alpha * logp)) + gamma * jnp.mean(params["theta"][buf[0]])
+    # Exact REINFORCE gradient wrt logp: (r * (A - beta * kl - alpha * logp)) / N on batch, gamma / M on buffer
+    expected_grad_x = ratios * (advantages - beta * kl - alpha * logp) / len(x[0])
+    expected_grad = jnp.concatenate([expected_grad_x, jnp.array([gamma / len(buf[0])])])
+
+    np.testing.assert_allclose(np.asarray(val), np.asarray(expected_val), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(grad["theta"]), np.asarray(expected_grad), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(aux[0]), np.asarray(jnp.mean(kl)), atol=1e-6)
+
+
+def test_zero_kl_at_pretrain_has_zero_gradient():
+    """At p_theta == p_pretrain (kl_loss == 0 identically), the finite-batch KL gradient
+    must be identically zero instead of injecting -beta * mean(r * grad(logp)) noise."""
+    ppo_loss_fn = make_ppo_loss_fn(_make_fake_logp_fn(), eps_clip=0.2, beta=0.3, alpha=0.0, gamma=0.0)
+
+    params = {"theta": jnp.array([-2.0, -1.5, -3.0, -1.0])}
+    x = (jnp.array([0, 1, 2]),)
+    buf = (jnp.array([3]),)
+    old_logp = jnp.array([-2.0, -1.5, -3.0])
+    pretrain_logp = jnp.array([-2.0, -1.5, -3.0])
+    advantages = jnp.zeros(3)
+
+    _, grad = jax.value_and_grad(ppo_loss_fn, has_aux=True)(
+        params, None, buf, x, old_logp, pretrain_logp, advantages
+    )
+    np.testing.assert_allclose(np.asarray(grad["theta"]), 0.0, atol=1e-7)
 
 
 def test_clipped_reward_surrogate_has_zero_gradient_without_regularizers():
@@ -68,33 +88,30 @@ def test_clipped_reward_surrogate_has_zero_gradient_without_regularizers():
     np.testing.assert_allclose(np.asarray(grad["theta"]), 0.0, atol=1e-7)
 
 
-def test_clipped_kl_still_pulls_toward_pretrain():
-    """When ratio is clipped and logp < pretrain_logp (negative kl_loss),
-    the KL penalty must still pull logp upward toward pretrain_logp instead of
-    collapsing to the spurious -(beta + alpha) * clamp(r) gradient."""
+def test_clipped_kl_pulls_toward_pretrain_including_small_negative_kl():
+    """When ratio is clipped and logp < pretrain_logp (for both large and small negative
+    kl_loss, including -1 < kl_loss < 0), the KL term must pull logp upward toward
+    pretrain_logp with exact REINFORCE gradient -beta * r * kl_loss."""
     eps_clip = 0.2
     beta = 0.2
     ppo_loss_fn = make_ppo_loss_fn(_make_fake_logp_fn(), eps_clip=eps_clip, beta=beta, alpha=0.0, gamma=0.0)
 
-    # Sample 0 is clipped: adv > 0 and ratio = exp(0.5) > 1 + eps_clip.
-    # Its logp (-6.0) is far below pretrain_logp (-1.0), so kl_loss = -5.0.
-    # Increasing logp reduces KL(pi || pi_pretrain), so dJ/d(logp) must be > 0.
-    params = {"theta": jnp.array([-6.0, -1.0])}
-    x = (jnp.array([0]),)
-    buf = (jnp.array([1]),)
-    old_logp = jnp.array([-6.5])
-    pretrain_logp = jnp.array([-1.0])
-    advantages = jnp.array([1.0])
+    for kl_loss in (-5.0, -0.5):
+        logp_val = -1.0 + kl_loss
+        params = {"theta": jnp.array([logp_val, -1.0])}
+        x = (jnp.array([0]),)
+        buf = (jnp.array([1]),)
+        old_logp = jnp.array([logp_val - 0.5])  # ratio = exp(0.5) > 1.2 -> clipped
+        pretrain_logp = jnp.array([-1.0])
+        advantages = jnp.array([1.0])
 
-    _, grad = jax.value_and_grad(ppo_loss_fn, has_aux=True)(
-        params, None, buf, x, old_logp, pretrain_logp, advantages
-    )
-    ratio = float(jnp.exp(0.5))
-    kl_loss = -5.0
-    # Exact gradient of -beta * ratio * kl_loss wrt logp is -beta * ratio * (kl_loss + 1) > 0
-    expected_grad = -beta * ratio * (kl_loss + 1.0)
-    assert expected_grad > 0.0
-    np.testing.assert_allclose(float(grad["theta"][0]), expected_grad, atol=1e-6)
+        _, grad = jax.value_and_grad(ppo_loss_fn, has_aux=True)(
+            params, None, buf, x, old_logp, pretrain_logp, advantages
+        )
+        ratio = float(jnp.exp(0.5))
+        expected_grad = -beta * ratio * kl_loss
+        assert expected_grad > 0.0
+        np.testing.assert_allclose(float(grad["theta"][0]), expected_grad, atol=1e-6)
 
 
 def test_kl_does_not_flip_advantage_clip_direction():

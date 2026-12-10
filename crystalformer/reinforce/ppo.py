@@ -13,10 +13,10 @@ from crystalformer.src.lattice import norm_lattice
 def make_ppo_loss_fn(logp_fn, eps_clip, beta=0.1, alpha=0.0, gamma=1.0, lamb_g=1.0, lamb_xyz=1.0,lamb_a=1.0, lamb_w=1.0, lamb_l=1.0):
 
     """
-    PPO clipped objective to maximize with KL and entropy regularization:
+    PPO clipped objective to maximize with REINFORCE KL and entropy regularization:
     J = E[min(r * A, clip(r, 1-eps, 1+eps) * A)]
-        - beta * E[r * (logp - pretrain_logp)]
-        - alpha * E[r * logp]
+        - beta * E[r * sg(logp - pretrain_logp)]
+        - alpha * E[r * sg(logp)]
         + gamma * E_buffer[logp]
     """
 
@@ -34,15 +34,18 @@ def make_ppo_loss_fn(logp_fn, eps_clip, beta=0.1, alpha=0.0, gamma=1.0, lamb_g=1
         ratios = jnp.exp(logp - old_logp)
 
         # Clip only the reward advantage surrogate; keep KL and entropy penalties outside
-        # so clipping cannot drop pretrain_logp or leak a spurious -(beta + alpha) * grad(logp).
+        # with stop_gradient on kl_loss and logp so:
+        # 1. clipping does not drop pretrain_logp or leak a spurious -(beta + alpha) * grad(logp),
+        # 2. the KL/entropy terms give the exact REINFORCE gradients -beta * r * kl_loss * grad(logp)
+        #    and -alpha * r * logp * grad(logp) without the extra -(beta + alpha) * r * grad(logp) noise term.
         surr1 = ratios * advantages
         surr2 = jax.lax.clamp(1-eps_clip, ratios, 1+eps_clip) * advantages
 
         # Final objective of clipped PPO with KL and entropy regularization
         ppo_loss = (
             jnp.mean(jnp.minimum(surr1, surr2))
-            - beta * jnp.mean(ratios * kl_loss)
-            - alpha * jnp.mean(ratios * logp)
+            - beta * jnp.mean(ratios * jax.lax.stop_gradient(kl_loss))
+            - alpha * jnp.mean(ratios * jax.lax.stop_gradient(logp))
             + gamma * jnp.mean(logp_buffer)
         )
 
