@@ -13,10 +13,11 @@ from crystalformer.src.lattice import norm_lattice
 def make_ppo_loss_fn(logp_fn, eps_clip, beta=0.1, alpha=0.0, gamma=1.0, lamb_g=1.0, lamb_xyz=1.0,lamb_a=1.0, lamb_w=1.0, lamb_l=1.0):
 
     """
-    PPO clipped objective function with KL divergence regularization
-    PPO_loss = PPO-clip + beta  * KL(P || P_pretrain)
-
-    Note that we only consider the logp_xyz and logp_l in the logp_fn
+    PPO clipped objective to maximize with REINFORCE KL and entropy regularization:
+    J = E[min(r * A, clip(r, 1-eps, 1+eps) * A)]
+        - beta * E[r * sg(logp - pretrain_logp)]
+        - alpha * E[r * sg(logp)]
+        + gamma * E_buffer[logp]
     """
 
     def ppo_loss_fn(params, key, buffer, x, old_logp, pretrain_logp, advantages):
@@ -26,20 +27,27 @@ def make_ppo_loss_fn(logp_fn, eps_clip, beta=0.1, alpha=0.0, gamma=1.0, lamb_g=1
 
         logp_g_buffer, logp_w_buffer, logp_xyz_buffer, logp_a_buffer, logp_l_buffer = logp_fn(params, key, *buffer, False)
         logp_buffer = lamb_g*logp_g_buffer + lamb_w*logp_w_buffer + lamb_xyz *logp_xyz_buffer + lamb_a*logp_a_buffer + lamb_l*logp_l_buffer
-            
-        kl_loss = logp - pretrain_logp  
-        advantages = advantages - beta * kl_loss - alpha * logp
+
+        kl_loss = logp - pretrain_logp
 
         # Finding the ratio (pi_theta / pi_theta__old)
         ratios = jnp.exp(logp - old_logp)
 
-        # Finding Surrogate Loss  
+        # Clip only the reward advantage surrogate; keep KL and entropy penalties outside
+        # with stop_gradient on kl_loss and logp so:
+        # 1. clipping does not drop pretrain_logp or leak a spurious -(beta + alpha) * grad(logp),
+        # 2. the KL/entropy terms give the exact REINFORCE gradients -beta * r * kl_loss * grad(logp)
+        #    and -alpha * r * logp * grad(logp) without the extra -(beta + alpha) * r * grad(logp) noise term.
         surr1 = ratios * advantages
         surr2 = jax.lax.clamp(1-eps_clip, ratios, 1+eps_clip) * advantages
 
-        # Final loss of clipped objective PPO
-        ppo_loss = jnp.mean(jnp.minimum(surr1, surr2))
-        ppo_loss += gamma * jnp.mean(logp_buffer)
+        # Final objective of clipped PPO with KL and entropy regularization
+        ppo_loss = (
+            jnp.mean(jnp.minimum(surr1, surr2))
+            - beta * jnp.mean(ratios * jax.lax.stop_gradient(kl_loss))
+            - alpha * jnp.mean(ratios * jax.lax.stop_gradient(logp))
+            + gamma * jnp.mean(logp_buffer)
+        )
 
         return ppo_loss, (jnp.mean(kl_loss), -jnp.mean(logp_g), -jnp.mean(logp_w), -jnp.mean(logp_a), -jnp.mean(logp_xyz), -jnp.mean(logp_l))
     
