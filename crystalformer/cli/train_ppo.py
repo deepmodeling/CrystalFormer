@@ -12,7 +12,6 @@ from crystalformer.src.loss import make_loss_fn
 from crystalformer.src.transformer import make_transformer
 from crystalformer.src.sample import make_sample_crystal
 from crystalformer.src.formula import formula_string_to_composition_vector
-import crystalformer.src.checkpoint as checkpoint
 from crystalformer.reinforce.ppo import train, make_ppo_loss_fn, load_ppo_checkpoints
 
 from orb_models.forcefield import pretrained
@@ -150,12 +149,10 @@ def main():
                                 optax.adamw(learning_rate=schedule, weight_decay=args.weight_decay)
                             )
 
-    opt_state = optimizer.init(params)
-
     print("\n========== Load checkpoint==========")
     params, pretrain_params, opt_state, epoch_finished = load_ppo_checkpoints(
         params,
-        opt_state,
+        optimizer,
         restore_path=args.restore_path,
         output_path=output_path,
         pretrain_path=args.pretrain_path,

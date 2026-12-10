@@ -95,8 +95,12 @@ def restore_opt_state(opt_state, ckpt_opt_state):
     return jax.tree_util.tree_unflatten(target_treedef, restored_leaves), True
 
 
-def load_ppo_checkpoints(params, opt_state, restore_path=None, output_path=None, pretrain_path=None):
+def load_ppo_checkpoints(params, optimizer, restore_path=None, output_path=None, pretrain_path=None):
     """Load PPO policy params, frozen KL reference params, and optimizer state.
+
+    Initializes ``opt_state = optimizer.init(params)`` after loading ``params``
+    so optimizer state dtypes always match the loaded parameters (e.g. float32
+    checkpoints loaded under ``jax_enable_x64=True``).
 
     Supports:
     - Fresh PPO from ``--pretrain_path`` (empty ``output_path``): initializes ``params``
@@ -104,8 +108,10 @@ def load_ppo_checkpoints(params, opt_state, restore_path=None, output_path=None,
     - Resuming PPO with ``--pretrain_path`` + ``--restore_path`` (or existing checkpoints
       in ``output_path``): restores ``params`` and compatible ``opt_state`` from the RL
       checkpoint while keeping ``pretrain_params`` frozen at ``pretrain_path``.
-    - Legacy ``--restore_path`` without ``--pretrain_path``: restores ``params`` and
-      compatible ``opt_state`` and uses ``params`` as ``pretrain_params``.
+    - Legacy ``--restore_path`` without ``--pretrain_path``: loads ``params`` and uses
+      it as ``pretrain_params``. Only restores ``opt_state`` if the checkpoint is marked
+      as a PPO checkpoint (``is_ppo=True``), so starting fresh PPO from an SFT checkpoint
+      does not inherit SFT's Adam moments and step count.
     """
     pretrain_params = None
     if pretrain_path is not None:
@@ -115,25 +121,35 @@ def load_ppo_checkpoints(params, opt_state, restore_path=None, output_path=None,
         print("Load pretrain reference checkpoint: %s, epoch finished: %g" % (pretrain_ckpt_filename, pretrain_epoch))
         pretrain_params = checkpoint.load_data(pretrain_ckpt_filename)["params"]
 
+    loaded_from_output = restore_path is None and output_path is not None
     search_path = restore_path or output_path
     ckpt_filename, epoch_finished = (
         checkpoint.find_ckpt_filename(search_path) if search_path is not None else (None, 0)
     )
 
-    opt_restored = False
+    ckpt = None
     if ckpt_filename is not None:
         print("Load checkpoint file: %s, epoch finished: %g" % (ckpt_filename, epoch_finished))
         ckpt = checkpoint.load_data(ckpt_filename)
         params = ckpt["params"]
-        opt_state, opt_restored = restore_opt_state(opt_state, ckpt.get("opt_state"))
-        if not opt_restored:
-            print("Failed to restore opt_state from checkpoint; using freshly initialized opt_state.")
     elif pretrain_params is not None:
         print("No RL checkpoint found in output path; initializing policy from pretrain checkpoint.")
         params = pretrain_params
         epoch_finished = 0
     else:
         print("No checkpoint file found. Start from scratch.")
+
+    # Initialize optimizer AFTER loading params so opt_state leaf dtypes match params.
+    opt_state = optimizer.init(params)
+
+    if ckpt is not None:
+        is_rl_resume = (pretrain_path is not None) or loaded_from_output or bool(ckpt.get("is_ppo", False))
+        if is_rl_resume:
+            opt_state, opt_restored = restore_opt_state(opt_state, ckpt.get("opt_state"))
+            if not opt_restored:
+                print("Failed to restore opt_state from checkpoint; using freshly initialized opt_state.")
+        else:
+            print("Loaded non-PPO checkpoint without --pretrain_path; using freshly initialized opt_state.")
 
     if pretrain_params is None:
         pretrain_params = params
@@ -329,7 +345,8 @@ def train(key, optimizer, opt_state, logp_fn, batch_reward_fn, ppo_loss_fn, samp
 
         if epoch % 10 == 0:
             ckpt = {"params": params,
-                    "opt_state" : opt_state
+                    "opt_state": opt_state,
+                    "is_ppo": True,
                    }
             ckpt_filename = os.path.join(path, "epoch_%06d.pkl" %(epoch))
             checkpoint.save_data(ckpt, ckpt_filename)

@@ -1,4 +1,3 @@
-import os
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -85,45 +84,57 @@ def test_restore_opt_state_rejects_incompatible_optimizer_and_shapes():
     assert jax.tree_util.tree_structure(fallback_shape) == jax.tree_util.tree_structure(adam.init(bigger_params))
 
 
-def test_load_ppo_checkpoints_fresh_auto_resume_and_explicit_resume(tmp_path):
-    """Verify --pretrain_path separates the frozen KL anchor from resumed RL checkpoints."""
+def test_load_ppo_checkpoints_fresh_auto_resume_explicit_and_legacy(tmp_path):
+    """Verify --pretrain_path separates the frozen KL anchor from resumed RL checkpoints,
+    and legacy --restore_path on an SFT checkpoint does not inherit SFT's Adam state."""
     pretrain_dir = tmp_path / "pretrain"
     rl_dir = tmp_path / "rl_run"
     pretrain_dir.mkdir()
     rl_dir.mkdir()
 
-    pretrain_params = {"w": jnp.array([1.0, 2.0])}
+    pretrain_params = {"w": jnp.array([1.0, 2.0], dtype=jnp.float32)}
     optimizer = _make_adam()
     sft_opt_state = optimizer.init(pretrain_params)
-    _, sft_opt_state = _step_optimizer(optimizer, pretrain_params, sft_opt_state, {"w": jnp.array([5.0, 5.0])})
+    _, sft_opt_state = _step_optimizer(optimizer, pretrain_params, sft_opt_state, {"w": jnp.array([5.0, 5.0], dtype=jnp.float32)})
     pretrain_ckpt = str(pretrain_dir / "epoch_005000.pkl")
+    # SFT checkpoints saved by main.py have no "is_ppo" marker.
     checkpoint.save_data({"params": pretrain_params, "opt_state": sft_opt_state}, pretrain_ckpt)
+
+    init_params = {"w": jnp.zeros(2, dtype=jnp.float32)}
 
     # 1. Fresh PPO run with --pretrain_path and empty output_path:
     #    initializes policy from pretrain_params, epoch_finished=0, fresh opt_state (not SFT's).
-    init_params = {"w": jnp.zeros(2)}
-    fresh_opt = optimizer.init(init_params)
     p, ref_p, opt_s, ep = load_ppo_checkpoints(
-        init_params, fresh_opt, restore_path=None, output_path=str(rl_dir), pretrain_path=pretrain_ckpt
+        init_params, optimizer, restore_path=None, output_path=str(rl_dir), pretrain_path=pretrain_ckpt
     )
     assert ep == 0
     np.testing.assert_allclose(np.asarray(p["w"]), np.asarray(pretrain_params["w"]))
     np.testing.assert_allclose(np.asarray(ref_p["w"]), np.asarray(pretrain_params["w"]))
-    # Fresh optimizer state should still have step count 0.
     assert int(opt_s[1].count) == 0
 
+    # 2. Legacy fresh PPO run with ONLY --restore_path <sft_ckpt> (no --pretrain_path):
+    #    must NOT inherit SFT's Adam moments / step count.
+    p_leg, ref_leg, opt_leg, ep_leg = load_ppo_checkpoints(
+        init_params, optimizer, restore_path=pretrain_ckpt, output_path=str(rl_dir), pretrain_path=None
+    )
+    assert ep_leg == 5000
+    np.testing.assert_allclose(np.asarray(p_leg["w"]), np.asarray(pretrain_params["w"]))
+    np.testing.assert_allclose(np.asarray(ref_leg["w"]), np.asarray(pretrain_params["w"]))
+    assert int(opt_leg[1].count) == 0
+    np.testing.assert_allclose(np.asarray(opt_leg[1].mu["w"]), 0.0)
+
     # Save an RL checkpoint at epoch 10 with drifted params and advanced RL opt_state.
-    rl_params = {"w": jnp.array([3.5, -1.5])}
+    rl_params = {"w": jnp.array([3.5, -1.5], dtype=jnp.float32)}
     rl_opt_state = optimizer.init(rl_params)
     for _ in range(4):
-        rl_params, rl_opt_state = _step_optimizer(optimizer, rl_params, rl_opt_state, {"w": jnp.array([0.2, -0.3])})
+        rl_params, rl_opt_state = _step_optimizer(optimizer, rl_params, rl_opt_state, {"w": jnp.array([0.2, -0.3], dtype=jnp.float32)})
     rl_ckpt = str(rl_dir / "epoch_000010.pkl")
-    checkpoint.save_data({"params": rl_params, "opt_state": rl_opt_state}, rl_ckpt)
+    checkpoint.save_data({"params": rl_params, "opt_state": rl_opt_state, "is_ppo": True}, rl_ckpt)
 
-    # 2. Auto-resume from output_path while passing the same --pretrain_path:
+    # 3. Auto-resume from output_path while passing the same --pretrain_path:
     #    policy + opt_state come from rl_dir/epoch_000010.pkl, while ref_p stays frozen at pretrain_ckpt.
     p2, ref_p2, opt_s2, ep2 = load_ppo_checkpoints(
-        init_params, optimizer.init(init_params), restore_path=None, output_path=str(rl_dir), pretrain_path=pretrain_ckpt
+        init_params, optimizer, restore_path=None, output_path=str(rl_dir), pretrain_path=pretrain_ckpt
     )
     assert ep2 == 10
     np.testing.assert_allclose(np.asarray(p2["w"]), np.asarray(rl_params["w"]))
@@ -131,18 +142,42 @@ def test_load_ppo_checkpoints_fresh_auto_resume_and_explicit_resume(tmp_path):
     assert int(opt_s2[1].count) == 4
     np.testing.assert_allclose(np.asarray(opt_s2[1].mu["w"]), np.asarray(rl_opt_state[1].mu["w"]))
 
-    # 3. Explicit resume with --restore_path + --pretrain_path:
+    # 4. Explicit resume with --restore_path + --pretrain_path:
     p3, ref_p3, opt_s3, ep3 = load_ppo_checkpoints(
-        init_params, optimizer.init(init_params), restore_path=rl_ckpt, output_path=str(tmp_path), pretrain_path=pretrain_ckpt
+        init_params, optimizer, restore_path=rl_ckpt, output_path=str(tmp_path), pretrain_path=pretrain_ckpt
     )
     assert ep3 == 10
     np.testing.assert_allclose(np.asarray(p3["w"]), np.asarray(rl_params["w"]))
     np.testing.assert_allclose(np.asarray(ref_p3["w"]), np.asarray(pretrain_params["w"]))
     assert int(opt_s3[1].count) == 4
 
-    # 4. Missing --pretrain_path file raises FileNotFoundError instead of silently falling back.
+    # 5. Missing --pretrain_path file raises FileNotFoundError instead of silently falling back.
     with pytest.raises(FileNotFoundError):
-        load_ppo_checkpoints(init_params, fresh_opt, pretrain_path=str(tmp_path / "missing"))
+        load_ppo_checkpoints(init_params, optimizer, pretrain_path=str(tmp_path / "missing"))
+
+
+def test_load_ppo_checkpoints_matches_loaded_param_dtype_under_x64(tmp_path):
+    """When jax_enable_x64=True (as in train_ppo.py), loading a float32 checkpoint
+    must produce a float32 opt_state matching the loaded params, not float64."""
+    prev_x64 = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", True)
+    try:
+        optimizer = _make_adam()
+        # Fresh init under x64 has float64 weights; saved SFT/PPO checkpoint has float32 weights.
+        init_params_f64 = {"w": jnp.zeros(2, dtype=jnp.float64)}
+        ckpt_params_f32 = {"w": np.array([1.0, 2.0], dtype=np.float32)}
+        ckpt_opt_f32 = optimizer.init({"w": jnp.array([1.0, 2.0], dtype=jnp.float32)})
+        ckpt_path = str(tmp_path / "epoch_000010.pkl")
+        checkpoint.save_data({"params": ckpt_params_f32, "opt_state": ckpt_opt_f32, "is_ppo": True}, ckpt_path)
+
+        p, _, opt_s, _ = load_ppo_checkpoints(
+            init_params_f64, optimizer, restore_path=ckpt_path, output_path=str(tmp_path), pretrain_path=None
+        )
+        assert p["w"].dtype == np.float32
+        assert opt_s[1].mu["w"].dtype == jnp.float32
+        assert opt_s[1].nu["w"].dtype == jnp.float32
+    finally:
+        jax.config.update("jax_enable_x64", prev_x64)
 
 
 def test_ppo_train_resume_keeps_frozen_pretrain_anchor_and_opt_state(tmp_path):
@@ -182,14 +217,14 @@ def test_ppo_train_resume_keeps_frozen_pretrain_anchor_and_opt_state(tmp_path):
     opt_state = optimizer.init(resumed_params)
     _, opt_state = _step_optimizer(optimizer, resumed_params, opt_state, {"theta": jnp.array(0.2, dtype=jnp.float32)})
     ckpt_path = str(tmp_path / "epoch_000010.pkl")
-    checkpoint.save_data({"params": resumed_params, "opt_state": opt_state}, ckpt_path)
+    checkpoint.save_data({"params": resumed_params, "opt_state": opt_state, "is_ppo": True}, ckpt_path)
 
     pretrain_ckpt_path = str(tmp_path / "pretrain_epoch_000001.pkl")
     checkpoint.save_data({"params": pretrain_params, "opt_state": optimizer.init(pretrain_params)}, pretrain_ckpt_path)
 
     loaded_params, loaded_pretrain, loaded_opt_state, epoch_finished = load_ppo_checkpoints(
         {"theta": jnp.array(0.0, dtype=jnp.float32)},
-        optimizer.init({"theta": jnp.array(0.0, dtype=jnp.float32)}),
+        optimizer,
         restore_path=ckpt_path,
         output_path=str(tmp_path),
         pretrain_path=pretrain_ckpt_path,
@@ -197,11 +232,7 @@ def test_ppo_train_resume_keeps_frozen_pretrain_anchor_and_opt_state(tmp_path):
     assert epoch_finished == 10
     assert int(loaded_opt_state[1].count) == 1
 
-    # Run 1 PPO epoch with 1 inner PPO step.
-    # Because rewards are uniform (advantages == 0) and beta > 0 with theta (-3.0) < pretrain (-1.0),
-    # KL regularization against the frozen pretrain_params (-1.0) must pull theta UP toward -1.0.
-    # If pretrain_params were wrongly overwritten by resumed_params (-3.0), kl_loss would start at 0
-    # and the update would be different (actually zero or pushing the wrong direction).
+    # Run 1 PPO epoch with 1 inner PPO step (ending on epoch 11, or run from 9 -> 10 to also verify saved is_ppo).
     key = jax.random.PRNGKey(0)
     new_params_fixed, new_opt_state = train(
         key,
