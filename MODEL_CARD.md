@@ -1,10 +1,20 @@
 # Model Card
 
-We release two pretrained checkpoints, both trained on the [Alex-20s](https://huggingface.co/datasets/zdcao/alex-20s) dataset with the same model architecture but different `cfg_drop_prob` settings.
+We provide two multitask checkpoints and one CSP-only checkpoint trained on [Alex-20s](https://huggingface.co/datasets/zdcao/alex-20s).
 
 ## Multitask
 
-A unified model for both de novo generation (DNG) and crystal structure prediction (CSP), trained with  `0 < cfg_drop_prob < 1`. The model seamlessly switches between DNG and CSP depending on whether a chemical formula is provided.
+Both multitask checkpoints support de novo generation (DNG) without a chemical formula and crystal structure prediction (CSP) when a formula is provided.
+
+### Multitask v2 (epoch 39,300)
+
+- **Weights**: [Google Drive](https://drive.google.com/file/d/1V5w4aKWjoInsR9qb_4OR7d_etD9wdZfO/view?usp=sharing) | [Hugging Face](https://huggingface.co/zdcao/CrystalFormer/resolve/main/alex20s/multi_v2/epoch_039300.pkl)
+
+We trained this model from scratch with `cfg_drop_prob=0.5`. The training loss scores only [independent fractional coordinates](https://github.com/deepmodeling/CrystalFormer/pull/16) and uses a [joint lattice likelihood](https://github.com/deepmodeling/CrystalFormer/pull/17) with one mixture component shared across the free lattice parameters.
+
+The checkpoint contains only `params`. Use the existing sampler without changes. For fine-tuning, initialize a new optimizer.
+
+### Original multitask checkpoint (epoch 44,000)
 
 - **Weights**: [Google Drive](https://drive.google.com/file/d/1qr-e0C2KrgPhnDOv4sn-FWI0r2pdQ0vk/view?usp=sharing) | [Hugging Face](https://huggingface.co/zdcao/CrystalFormer/resolve/main/alex20s/multi/epoch_044000.pkl)
 
@@ -16,7 +26,7 @@ A dedicated crystal structure prediction model, trained with `cfg_drop_prob=0` (
 
 ## Model Architecture
 
-Both checkpoints share the same Transformer architecture:
+All three checkpoints use the same Transformer architecture.
 
 ```python
 params, transformer = make_transformer(
@@ -47,5 +57,5 @@ params, transformer = make_transformer(
 - Structure complexity: no more than 20 Wyckoff sites in the conventional cell
 
 ## Speeds, Sizes, Times
-- Both models contain ~13.8M parameters
+- Each model contains ~13.8M parameters
 - Generating 45,000 crystal samples on a single A100 GPU takes ~440 seconds (~10 ms per sample)
