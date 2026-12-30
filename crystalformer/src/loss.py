@@ -5,7 +5,7 @@ from functools import partial
 
 from crystalformer.src.von_mises import von_mises_logpdf
 from crystalformer.src.lattice import make_lattice_mask
-from crystalformer.src.wyckoff import mult_table, fc_mask_table
+from crystalformer.src.wyckoff import mult_table, fc_independent_mask_table
 
 
 def make_loss_fn(n_max, atom_types, wyck_types, Kx, Kl, transformer, lamb_a=1.0, lamb_w=1.0, lamb_l=1.0):
@@ -67,7 +67,7 @@ def make_loss_fn(n_max, atom_types, wyck_types, Kx, Kl, transformer, lamb_a=1.0,
 
         X, Y, Z = XYZ[:, 0], XYZ[:, 1], XYZ[:,2]
 
-        fc_mask = jnp.logical_and((W>0)[:, None], fc_mask_table[G-1, W]) # (n_max, 3)
+        fc_mask = jnp.logical_and((W > 0)[:, None], fc_independent_mask_table[G - 1, W])  # (n_max, 3)
         logp_x = compute_logp_x(h_x, X, fc_mask[:, 0])
         logp_y = compute_logp_x(h_y, Y, fc_mask[:, 1])
         logp_z = compute_logp_x(h_z, Z, fc_mask[:, 2])
