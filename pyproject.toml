@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "crystalformer"
-version = "0.6"
+version = "0.6.1"
 description = "CrystalFormer is a transformer-based autoregressive model specifically designed for space group-controlled generation of crystalline materials."
 authors = [
     { name = "iopcompphys", email = "wanglei@iphy.ac.cn" }
